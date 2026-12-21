@@ -21,12 +21,13 @@ ep_headerauth/
 
 ## Helpers used
 
-_None — `ep_plugin_helpers` is not a dependency. Adoption is part of the helpers-adoption sweep (Phase 4)._
+* `ep_plugin_helpers/logger` (`createLogger`) — declared in `package.json`
+  dependencies and used for all plugin logging.
 
 
 ## Helpers NOT used
 
-_To be audited in the helpers-adoption sweep (Phase 4)._
+_Only `logger` is used so far; the rest is yet to be audited._
 
 
 ## Running tests locally
@@ -52,6 +53,7 @@ pnpm --filter ep_etherpad-lite run test-ui
 
 ## Quick reference: hooks declared in `ep.json`
 
-* Server: `authenticate`, `handleMessage`, `loadSettings`
+* Server: `authenticate`, `getAuthorId`, `handleMessage`, `loadSettings`,
+  `preAuthorize`, `socketio`
 
 When adding a hook, register it in both `ep.json` *and* the matching `exports.<hook> = ...` in the JS file.
