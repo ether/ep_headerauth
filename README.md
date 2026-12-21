@@ -44,8 +44,9 @@ In your `settings.json`:
 
 ## Re-validation
 
-Etherpad grants access from the session cookie and only calls the `authenticate`
-hook when there is no session user. Without re-validation, a browser that has
+Etherpad grants access from the session cookie and only runs the `authenticate`
+hook again when the session cannot satisfy the request (an `/admin-auth` page a
+non-admin session reaches, say). Without re-validation, a browser that has
 already logged in as bob keeps being served as bob even after the proxy sends a
 header for alice, or no header at all (SSO logged out), because the session
 cookie is re-issued on every response.
@@ -56,19 +57,26 @@ with the user stored in the session. Exactly what is checked, and when:
 * **On every HTTP request** (`preAuthorize` hook): if the header names a
   different user, or is missing, the session user is removed. Etherpad then runs
   the normal authentication flow, which logs the new user in, or fails the
-  request when there is no header. If the header still names the same user, the
-  stored display name is refreshed from the current `displayname_header` value,
-  so a changed display name takes effect without waiting for the session to end
-  (a missing display name header leaves the stored one alone). A session that is
-  not recognised as belonging to this plugin is only removed when the header
-  positively names somebody else; see "Upgrading from 1.1.x and earlier".
+  request when there is no header. A header that is present but cannot be used
+  (empty, longer than 255 characters, containing a control character, sent more
+  than once) counts as naming somebody else, so it removes the session user too.
+  If the header still names the same user, the stored display name is refreshed
+  from the current `displayname_header` value, so a changed display name takes
+  effect without waiting for the session to end (a missing display name header
+  leaves the stored one alone). A session that is not recognised as belonging to
+  this plugin is only removed when the header names somebody else or is present
+  but unusable; see "Upgrading from 1.1.x and earlier".
 * **On every new socket.io connection** (`socketio` hook): the handshake of a
-  namespace does not go through Etherpad's HTTP access check, so each namespace
-  (`/`, `/settings`, `/pluginfw/installer`) gets its own check, using the same
-  rule as the HTTP check above. A connection whose session user belongs to this
-  plugin but whose handshake headers are missing, invalid, sent more than once,
-  or name a different user is rejected; a connection whose session was created by
-  another authentication method is rejected when the header names somebody else.
+  namespace does not go through Etherpad's HTTP access check, so every namespace
+  gets its own check, using the same rule as the HTTP check above. That is
+  Etherpad's own namespaces (`/`, `/settings`, `/pluginfw/installer`), the
+  namespaces that already exist when the hook runs, and the namespaces other
+  plugins create later (socket.io announces those with its `new_namespace`
+  event); no namespace is ever checked twice. A connection whose session user
+  belongs to this plugin but whose handshake header is missing, unusable, sent
+  more than once, or names a different user is rejected; a connection whose
+  session was created by another authentication method is rejected when the
+  header names somebody else or is present but unusable.
 * **When an HTTP request shows that the identity changed**: the sockets that are
   already open belong to the previous identity, so they are closed. A pad socket
   is first told that access is denied, so the pad shows its normal "no access"
@@ -88,8 +96,9 @@ Set `"revalidate": false` if your proxy only sends the headers on some requests
 (for example only on the initial page load). Turning it off means an existing
 session keeps working with whatever identity it was created with: a browser that
 stops sending the header, or that gets a header for another user, keeps its old
-session until the session expires or the user logs out. That is the behaviour of
-ep_headerauth 1.1.x and earlier.
+session until the session expires or the user logs out -- except on the requests
+the session cannot satisfy, where Etherpad runs the authentication flow again and
+the header is used. That is the behaviour of ep_headerauth 1.1.x and earlier.
 
 ## Upgrade notes / behaviour changes
 
@@ -100,17 +109,25 @@ For release notes:
   pad connection. If it does not, pads fail to connect and requests are refused
   with 401. Set `"revalidate": false` in `ep_headerauth` to go back to the
   1.1.x behaviour (see "Re-validation").
-* **Every user gets a new author** the first time they connect: a new colour, and
-  earlier edits stay attributed to their old author. Set
-  `"author_from_username": false` to keep the token-based authors.
+* **Every user gets a new author**: existing sessions are rebuilt on the next
+  request (see below), and the author is then mapped from the username, so the
+  cursor and the text get a new colour while earlier edits stay attributed to the
+  old author. Set `"author_from_username": false` to keep the token-based
+  authors.
 * **Only `is_admin`, `readOnly` and `canCreate` are copied** from a matching
   `settings.users` entry into the session user. Plugins that read other
   per-user properties from `session.user` will no longer see them for
   header-authenticated users.
-* **Users authenticate again after upgrading**: sessions written by 1.1.x and
-  earlier are re-validated like new ones, so most browsers have to load Etherpad
-  again once. Deleting the stored sessions (`sessionstorage:*` records) achieves
-  the same thing deterministically.
+* **Sessions written by 1.1.x and earlier are rebuilt.** When their header still
+  names the same user, the session is kept -- nobody has to log in again -- but
+  `req.session.user` is replaced by a freshly built session user: it gains the
+  marker this version uses, drops whatever the old version copied out of
+  `settings.users` (a `password` or `hash` included) and picks up the properties
+  configured now. Such a user gets the new per-username author on their next page
+  load. A session whose header is missing or names somebody else is removed like
+  any other stale session, so that browser authenticates again. Deleting the
+  stored sessions (`sessionstorage:*` records) achieves the same thing
+  deterministically.
 
 ## Upgrading from 1.1.x and earlier
 
@@ -128,16 +145,19 @@ session user is treated as one of this plugin's own when either
   `settings.users`.
 
 Such sessions are re-validated exactly like new ones: a header for another user,
-or no header at all, removes them, so those browsers have to authenticate again.
-A session that survives the upgrade unchanged keeps its current author until its
-identity changes (which forces a new login), so no edit is re-attributed by the
-upgrade itself.
+an unusable header, or no header at all removes them, so those browsers have to
+authenticate again. A session whose header still names the same user is kept and
+rebuilt in place (see "Upgrade notes"), so its owner is not asked to log in
+again; the rebuild is what gives them the new per-username author.
 
 What this cannot rule out:
 
 * A session of a user that **is** configured in `settings.users` **with** a
-  usable `password`, whose session user carries no `password` property, is
-  indistinguishable from a genuine password login and is left alone.
+  secret -- a `password`, or a `hash` in the format plugins such as ep_hash_auth
+  use -- whose session user carries no `password` property, is indistinguishable
+  from a genuine password login and is left alone. Treating those sessions as our
+  own would remove them on every request without a header, which would lock such
+  users out of the instance while `revalidate` is on.
 * The shape test is a heuristic. A session user of another authentication plugin
   that happens to carry only `username`, optionally `displayname`/`is_admin` and
   a username that is not a key of `settings.users` is treated as one of this

@@ -28,7 +28,9 @@ describe(__filename, function () {
 
   let agent = null;
   let ready = false;
-  const backup = {};
+  // The ep_headerauth settings this file configures, restored after each test
+  // that changes them.
+  let configured = null;
 
   // A pad page and an admin-only page. Etherpad answers an authorized admin
   // request to a /admin-auth path with 200 "Authorized" and any other request
@@ -36,43 +38,95 @@ describe(__filename, function () {
   const padUrl = '/p/headerauth-integration';
   const adminUrl = '/admin-auth/headerauth-check';
 
-  before(async function () {
-    ready = pluginDefs.loaded && loadedHook('preAuthorize') != null &&
-        loadedHook('authenticate') != null && loadedHook('loadSettings') != null;
-    if (!ready) return;
-    agent = await common.init();
-    backup.requireAuthentication = settings.requireAuthentication;
-    backup.trustProxy = settings.trustProxy;
-    backup.users = settings.users;
-    backup.epHeaderauth = settings.ep_headerauth;
-    settings.requireAuthentication = true;
-    settings.trustProxy = true;
-    // alice is configured, bob is not: only alice ends up as an admin.
-    settings.users = {alice: {is_admin: true}};
-    settings.ep_headerauth = {username_header: 'x-authenticated-user',
-      displayname_header: 'x-authenticated-name', revalidate: true,
-      author_from_username: true};
-    // Re-run the loaded plugin's loadSettings hook so that it reads the settings
-    // above instead of the ones Etherpad started with.
+  // Every setting this file touches, remembered as it was before. A key that was
+  // not there at all is removed again instead of being set to undefined.
+  const MISSING = Symbol('missing');
+  const backup = new Map();
+  const SETTINGS_KEYS = ['requireAuthentication',
+    'trustProxy',
+    'users',
+    'ep_headerauth',
+    'headerauth'];
+
+  const save = (key) => {
+    if (backup.has(key)) return;
+    const present = Object.prototype.hasOwnProperty.call(settings, key);
+    backup.set(key, present ? settings[key] : MISSING);
+  };
+
+  const restore = (key) => {
+    const value = backup.get(key);
+    if (value === MISSING) delete settings[key];
+    else settings[key] = value;
+  };
+
+  // Re-runs the loaded plugin's loadSettings hook, so that it reads the settings
+  // object above instead of the one it read when Etherpad started.
+  const reloadSettings = async () => {
     await new Promise((resolve, reject) => {
       loadedHook('loadSettings')('loadSettings', {settings},
           (err) => (err ? reject(err) : resolve()));
     });
-  });
-
-  // Puts a setting back the way it was; a setting that did not exist is removed
-  // again instead of being set to undefined.
-  const restore = (name) => {
-    if (backup[name] === undefined) delete settings[name];
-    else settings[name] = backup[name];
   };
+
+  // supertest's agent keeps no cookie jar, so the session cookie is captured from
+  // the responses and sent back explicitly. `jar` maps a cookie name to its value
+  // and is updated with every Set-Cookie the server sends, so a rotated session
+  // cookie is carried forward.
+  const send = async (url, headers, jar) => {
+    const request = agent.get(url);
+    for (const [name, value] of Object.entries(headers)) request.set(name, value);
+    if (jar.size > 0) {
+      const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+      request.set('Cookie', cookie);
+    }
+    const res = await request;
+    for (const raw of [].concat(res.headers['set-cookie'] || [])) {
+      const pair = raw.split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+    }
+    return res;
+  };
+
+  // The name of Etherpad's session cookie (src/node/hooks/express.ts).
+  const sessionCookieName = () => {
+    const prefix = (settings.cookie != null && settings.cookie.prefix) || '';
+    return `${prefix}express_sid`;
+  };
+
+  // Logs in through the pad page and returns the cookies of the new session.
+  const loginAs = async (username) => {
+    const jar = new Map();
+    const res = await send(padUrl, {'x-authenticated-user': username}, jar);
+    assert.equal(res.status, 200, `logging in as ${username}`);
+    assert.ok(jar.has(sessionCookieName()), 'the server issued a session cookie');
+    return jar;
+  };
+
+  before(async function () {
+    // pluginDefs is filled while Etherpad loads its plugins, which happens in
+    // init(), so whether the plugin is loaded can only be decided afterwards.
+    agent = await common.init();
+    ready = pluginDefs.loaded && loadedHook('preAuthorize') != null &&
+        loadedHook('authenticate') != null && loadedHook('loadSettings') != null;
+    if (!ready) return;
+    for (const key of SETTINGS_KEYS) save(key);
+    settings.requireAuthentication = true;
+    settings.trustProxy = true;
+    // alice is configured, bob is not: only alice ends up as an admin.
+    settings.users = {alice: {is_admin: true}};
+    configured = {username_header: 'x-authenticated-user',
+      displayname_header: 'x-authenticated-name', revalidate: true,
+      author_from_username: true};
+    settings.ep_headerauth = {...configured};
+    await reloadSettings();
+  });
 
   after(async function () {
     if (!ready) return;
-    restore('requireAuthentication');
-    restore('trustProxy');
-    restore('users');
-    restore('ep_headerauth');
+    for (const key of SETTINGS_KEYS) restore(key);
+    await reloadSettings();
   });
 
   it('logs a user in from the username header', async function () {
@@ -87,16 +141,65 @@ describe(__filename, function () {
 
   it('replaces the session user when the header names another user', async function () {
     if (!ready) return this.skip();
-    // The same agent keeps the cookie from the previous requests: the session
-    // still holds bob, and the header now says alice, who is configured as an
-    // admin. A 200 here means the stale session was removed and alice logged in.
-    const res = await agent.get(adminUrl).set('x-authenticated-user', 'alice').expect(200);
+    const jar = await loginAs('bob');
+    const bobSession = jar.get(sessionCookieName());
+    // Bob's own session cookie, now sent with a header for alice. On a page bob
+    // can already reach Etherpad serves the request from the session and never
+    // looks at the header again, so the only sign that the stale session was
+    // replaced is the rotated session id: without the check bob's session would
+    // be kept and the cookie would not change.
+    const padRes = await send(padUrl, {'x-authenticated-user': 'alice'}, jar);
+    assert.equal(padRes.status, 200);
+    assert.notEqual(jar.get(sessionCookieName()), bobSession,
+        'the session id was rotated when the identity changed');
+    // The session now belongs to alice, who is configured as an admin, so an
+    // admin page answers "Authorized". Served from bob's session it would be
+    // refused with 403.
+    const res = await send(adminUrl, {'x-authenticated-user': 'alice'}, jar);
+    assert.equal(res.status, 200);
     assert.equal(res.text, 'Authorized');
   });
 
   it('refuses a request without the header once the session belonged to a header user',
       async function () {
         if (!ready) return this.skip();
-        await agent.get(padUrl).expect(401);
+        const jar = await loginAs('bob');
+        // The cookie as it was issued, before anything replaced it: the SSO
+        // logged out and sends no header at all.
+        const original = new Map([[sessionCookieName(), jar.get(sessionCookieName())]]);
+        const res = await send(padUrl, {}, original);
+        assert.equal(res.status, 401, 'the stale session is not served');
       });
+
+  it('serves the stale session when revalidation is disabled', async function () {
+    if (!ready) return this.skip();
+    // The control for the two tests above, run as both settings in one place.
+    // Here bob is the admin and alice is not, which tells them apart by who the
+    // admin page serves: with re-validation on, the header replaces the session
+    // user, so alice -- who is not an admin -- is served and the request is
+    // refused; with it off, bob's session is kept and he is served as the admin.
+    //
+    // A control built on a session that cannot satisfy the admin page would not
+    // work: Etherpad runs the authenticate hook again for every such request
+    // (webaccess.ts step 3), so the header replaces the user whatever this
+    // setting says.
+    settings.users = {bob: {is_admin: true}};
+    settings.ep_headerauth = {...configured, revalidate: true};
+    await reloadSettings();
+    try {
+      const onJar = await loginAs('bob');
+      const onRes = await send(adminUrl, {'x-authenticated-user': 'alice'}, onJar);
+      assert.equal(onRes.status, 403, 'alice replaced bob and is not an admin');
+      settings.ep_headerauth = {...configured, revalidate: false};
+      await reloadSettings();
+      const offJar = await loginAs('bob');
+      const offRes = await send(adminUrl, {'x-authenticated-user': 'alice'}, offJar);
+      assert.equal(offRes.status, 200);
+      assert.equal(offRes.text, 'Authorized', 'bob is served from his stale session');
+    } finally {
+      restore('users');
+      settings.ep_headerauth = {...configured};
+      await reloadSettings();
+    }
+  });
 });
