@@ -32,7 +32,7 @@ In your `settings.json`:
     // Defaults to "x-authenticated-name"
     "displayname_header": "x-authenticated-name",
     // Defaults to true. Re-check the headers on every HTTP request and on every
-    // socket.io message (see "Re-validation" below).
+    // new socket.io connection (see "Re-validation" below).
     "revalidate": true,
     // Defaults to true. Tie the author to the username from the header instead of
     // to the browser's author token cookie (see "Author identity" below).
@@ -51,20 +51,30 @@ header for alice, or no header at all (SSO logged out), because the session
 cookie is re-issued on every response.
 
 With `revalidate: true` (the default) the plugin compares the username header
-with the user stored in the session:
+with the user stored in the session. Exactly what is checked, and when:
 
-* On every HTTP request (`preAuthorize` hook): if the header names a different
-  user, or is missing, the session user is removed. Etherpad then runs the normal
-  authentication flow, which logs the new user in, or fails the request when
-  there is no header. If the header still names the same user, the stored display
-  name is refreshed from the current `displayname_header` value, so a changed
-  display name takes effect without waiting for the session to end (a missing
-  display name header leaves the stored one alone). Sessions created by other
-  authentication methods are never touched.
-* On every socket.io message (`handleMessage` hook): if the headers of the
-  handshake that opened the socket do not match the session user, the message is
-  dropped and a warning is logged. Reloading the page goes through the HTTP check
-  above.
+* **On every HTTP request** (`preAuthorize` hook): if the header names a
+  different user, or is missing, the session user is removed. Etherpad then runs
+  the normal authentication flow, which logs the new user in, or fails the
+  request when there is no header. If the header still names the same user, the
+  stored display name is refreshed from the current `displayname_header` value,
+  so a changed display name takes effect without waiting for the session to end
+  (a missing display name header leaves the stored one alone). A session that is
+  not recognised as belonging to this plugin is only removed when the header
+  positively names somebody else; see "Upgrading from 1.1.x and earlier".
+* **On every new socket.io connection** (`socketio` hook): the handshake of a
+  namespace does not go through Etherpad's HTTP access check, so each namespace
+  (`/`, `/settings`, `/pluginfw/installer`) gets its own check. A connection
+  whose session user belongs to this plugin but whose handshake headers are
+  missing, invalid, sent more than once, or name a different user is rejected.
+* **When an HTTP request shows that the identity changed**: the sockets that are
+  already open belong to the previous identity, so they are closed. A pad socket
+  is first told that access is denied, so the pad shows its normal "no access"
+  state instead of loading forever.
+* **On every socket.io message** (`handleMessage` hook, second line of defence):
+  if the headers of the handshake that opened the socket do not match the session
+  user, the message is dropped, the socket is told that access is denied and the
+  socket is closed. Reloading the page goes through the HTTP check above.
 
 Set `"revalidate": false` if your proxy only sends the headers on some requests
 (for example only on the initial page load). Turning it off means an existing
@@ -76,22 +86,47 @@ ep_headerauth 1.1.x and earlier.
 ## Upgrading from 1.1.x and earlier
 
 Versions before this one did not mark the sessions they created, so after an
-upgrade those old sessions cannot be told apart from sessions of other
-authentication methods with certainty. The plugin treats an unmarked session user
-as one of its own when it looks like the object an older version stored (only a
-username, optionally a display name, optionally `is_admin`, plus whatever
-Etherpad adds while browsing pads) **and** the username is not a key of
-`settings.users`. Such sessions are re-validated exactly like new ones: a header
-for another user, or no header at all, removes them, so those browsers have to
-authenticate again once. A session that survives the upgrade unchanged keeps its
-current author until its identity changes (which forces a new login), so no edit
-is re-attributed by the upgrade itself.
+upgrade those old sessions can only be recognised by inference. An unmarked
+session user is treated as one of this plugin's own when either
 
-Sessions of users that are keys of `settings.users` — the users of Etherpad's
-built-in password authentication — are left alone, so password logins survive the
-upgrade. If you run another authentication plugin next to this one, its session
-users are only left alone when they carry more than the properties listed above;
-otherwise they may be asked to authenticate again once as well.
+* it carries positive evidence that Etherpad's built-in password authentication
+  did not create it — it still has a `password` property (that path deletes it),
+  or its username is a key of `settings.users` whose entry has no usable
+  `password` (such a login would be refused) — or
+* its shape matches what an older version stored: the `settings.users` entry
+  itself plus `username`, optionally `displayname` and `is_admin`, plus whatever
+  Etherpad adds while browsing pads, and a username that is not a key of
+  `settings.users`.
+
+Such sessions are re-validated exactly like new ones: a header for another user,
+or no header at all, removes them, so those browsers have to authenticate again.
+A session that survives the upgrade unchanged keeps its current author until its
+identity changes (which forces a new login), so no edit is re-attributed by the
+upgrade itself.
+
+What this cannot rule out:
+
+* A session of a user that **is** configured in `settings.users` **with** a
+  usable `password`, whose session user carries no `password` property, is
+  indistinguishable from a genuine password login and is left alone.
+* The shape test is a heuristic. A session user of another authentication plugin
+  that happens to carry only `username`, optionally `displayname`/`is_admin` and
+  a username that is not a key of `settings.users` is treated as one of this
+  plugin's own. It is then removed whenever the header is missing or names
+  somebody else, which makes that plugin authenticate again — on **every** such
+  request, not just once, if your proxy sends no header at all. Give such a
+  plugin a session user with an extra property (or run it without this plugin's
+  re-validation) if that matters.
+* Independently of the above, **any** session — whoever created it — is removed
+  when a valid username header names a different user. That is what closes stale
+  sessions of privileged users after an upgrade.
+
+If you want certainty rather than inference, delete the stored sessions when you
+upgrade: remove the `sessionstorage:*` records from your session store (all of
+them if you can afford to log everybody out) and restart Etherpad. Note that
+sessions written by the old version may contain the configured `password`/`hash`
+property of the user, because that version put the `settings.users` entry itself
+into the session; deleting them also removes those copies.
 
 ## Author identity
 
@@ -103,7 +138,10 @@ the previous user's author.
 With `author_from_username: true` (the default) the plugin implements Etherpad's
 `getAuthorId` hook and maps each username to one author. The same SSO user is
 then the same author on every browser and device, and two users sharing a browser
-are two authors.
+are two authors. Usernames are matched exactly (case-sensitive); the mapper stored
+in the database is `headerauth:` followed by the SHA-256 digest of the username,
+so the key stays short enough for the SQL backends whatever the length of the
+username.
 
 Note that existing users get a new author the first time they connect after this
 change: their cursor and text get a new colour, and their earlier edits stay
@@ -126,13 +164,29 @@ reach Etherpad directly can choose any username.** Therefore:
   requests, use `revalidate: false` (which weakens the guarantees above) or fix
   the proxy configuration.
 
+**A header username that is a key of `settings.users` receives that entry's
+configured properties — including `is_admin` — without any password check.** With
+`revalidate`/`author_from_username` defaults, an SSO user whose header says
+`admin` gets whatever `settings.users.admin` configures. Etherpad's port must
+therefore not be reachable by ordinary users at all, and operators must make sure
+that no SSO user can obtain such a username (the proxy sets the header from the
+authenticated identity, never from a client-supplied value).
+
+Only the documented Etherpad user properties are copied from a matching
+`settings.users` entry into the session (`is_admin`, `readOnly`, `canCreate`);
+`password`, `hash` and any other property are ignored, so no secret ends up in
+the session store or in the logs.
+
 Usernames taken from the header are validated: empty values, values longer than
-255 characters, values containing control characters, headers sent more than once
+255 characters, values containing control characters (C0 `\x00-\x1f`, DEL and
+C1 `\x80-\x9f`), headers sent more than once
 (Node joins repeated headers into one comma-separated string, so `x-authenticated-user:
 alice` plus `x-authenticated-user: bob` would arrive as `alice, bob`), and values
 naming prototype properties (`__proto__`, `constructor`, `prototype`, `toString`,
 ...) are rejected and authentication fails. A comma inside a single header value is
 not rejected, because LDAP distinguished names used as usernames contain commas.
+Header names configured in `settings.json` are lowercased, because Node lowercases
+the names of incoming headers.
 
 ## Installation
 

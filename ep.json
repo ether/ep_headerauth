@@ -7,7 +7,8 @@
         "getAuthorId": "ep_headerauth",
         "handleMessage": "ep_headerauth",
         "loadSettings": "ep_headerauth",
-        "preAuthorize": "ep_headerauth"
+        "preAuthorize": "ep_headerauth",
+        "socketio": "ep_headerauth"
       }
     }
   ]

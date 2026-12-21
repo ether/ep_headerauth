@@ -58,17 +58,25 @@ describe(__filename, function () {
     it('copies configured properties but not secrets, and does not modify settings.users',
         async function () {
           const users = {
-            alice: {is_admin: true, password: 'hunter2', padAuthorizations: {pad: 'create'}},
+            alice: {is_admin: true, readOnly: false, canCreate: true, password: 'hunter2',
+              hash: 'abc', padAuthorizations: {pad: 'create'}, custom: 'x'},
           };
           await loadSettings({trustProxy: true, users});
           const req = reqWithHeaders({'x-authenticated-user': 'alice'});
           assert.deepEqual(await authenticate(req), [true]);
           assert.equal(req.session.user.is_admin, true);
+          assert.equal(req.session.user.readOnly, false);
+          assert.equal(req.session.user.canCreate, true);
           assert.equal(req.session.user.password, undefined, 'no secret in the session');
+          assert.equal(req.session.user.hash, undefined, 'no secret in the session');
+          // Only the documented core properties are copied; everything else in the
+          // entry (including padAuthorizations) stays out of the session.
+          assert.equal(req.session.user.padAuthorizations, undefined);
+          assert.equal(req.session.user.custom, undefined);
           assert.notEqual(req.session.user, users.alice, 'the session user is a copy');
           // Per-session writes must not reach the shared settings object.
-          req.session.user.padAuthorizations.other = 'owner';
-          assert.deepEqual(users.alice.padAuthorizations, {pad: 'create'});
+          req.session.user.is_admin = false;
+          assert.equal(users.alice.is_admin, true);
           assert.deepEqual(Object.keys(users), ['alice'], 'no new settings.users entries');
         });
 
@@ -165,12 +173,31 @@ describe(__filename, function () {
       assert.equal(session.user.displayname, 'Bob Builder');
     });
 
-    it('leaves sessions created by other authentication methods alone', function () {
-      // A session user with properties that neither this plugin nor Etherpad puts
-      // on a session user (here: an LDAP plugin's distinguished name).
+    it('leaves sessions created by other authentication methods alone when no header arrives',
+        function () {
+          // A session user with properties that neither this plugin nor Etherpad
+          // puts on a session user (here: an LDAP plugin's distinguished name).
+          const session = sessionOf({username: 'bob', is_admin: true, dn: 'uid=bob,dc=example'});
+          plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+          assert.equal(session.user.username, 'bob');
+          assert.equal(session.user.dn, 'uid=bob,dc=example');
+        });
+
+    it('clears any session when the header names a different user', function () {
+      // The header is the identity of record while revalidation is on, so a
+      // session that names somebody else is removed whatever created it (this is
+      // what closes stale sessions of users that are keys of settings.users).
       const session = sessionOf({username: 'bob', is_admin: true, dn: 'uid=bob,dc=example'});
-      plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({'x-authenticated-user': 'alice'},
-          session)});
+      const result = plugin.preAuthorize('preAuthorize',
+          {req: reqWithHeaders({'x-authenticated-user': 'alice'}, session)});
+      assert.deepEqual(result, []);
+      assert.equal(session.user, undefined);
+    });
+
+    it('keeps a foreign session when the header names the same user', function () {
+      const session = sessionOf({username: 'bob', is_admin: true, dn: 'uid=bob,dc=example'});
+      plugin.preAuthorize('preAuthorize',
+          {req: reqWithHeaders({'x-authenticated-user': 'bob'}, session)});
       assert.equal(session.user.username, 'bob');
       assert.equal(session.user.dn, 'uid=bob,dc=example');
     });
@@ -350,7 +377,9 @@ describe(__filename, function () {
       const first = await plugin.getAuthorId('getAuthorId', {user});
       const second = await plugin.getAuthorId('getAuthorId', {user: {...user}});
       assert.equal(first, second);
-      assert.equal(first, 'a.headerauth:alice');
+      // The mapper is "headerauth:" plus the SHA-256 hex digest of the username
+      // (see the R1 test below for the length limit).
+      assert.match(first, /^a\.headerauth:[0-9a-f]{64}$/);
     });
 
     it('returns a different author for a different username', async function () {
@@ -376,4 +405,298 @@ describe(__filename, function () {
       assert.deepEqual(mappers, []);
     });
   });
+
+  describe('author mapper keys', function () {
+    const authorManager = require('ep_etherpad-lite/node/db/AuthorManager');
+    let mappers;
+    let origCreate;
+
+    beforeEach(function () {
+      mappers = [];
+      origCreate = authorManager.createAuthorIfNotExistsFor;
+      authorManager.createAuthorIfNotExistsFor = async (mapper) => {
+        mappers.push(mapper);
+        return {authorID: `a.${mappers.length}`};
+      };
+    });
+
+    afterEach(function () {
+      authorManager.createAuthorIfNotExistsFor = origCreate;
+    });
+
+    it('keeps the database key below the 100 character limit of the SQL backends',
+        async function () {
+          // ueberdb2's mysql, mssql and postgres drivers reject keys longer than
+          // 100 characters; core stores the mapper as "mapper2author:<mapper>".
+          const username = 'CN=' + 'x'.repeat(232) + ', DC=example, DC=com';
+          assert.equal(username.length, 255, 'the longest accepted username');
+          await plugin.getAuthorId('getAuthorId', {user: {username, headerauth: true}});
+          assert.equal(mappers.length, 1);
+          assert.ok(`mapper2author:${mappers[0]}`.length < 100,
+              `key is ${`mapper2author:${mappers[0]}`.length} characters long`);
+          assert.match(mappers[0], /^headerauth:[0-9a-f]{64}$/);
+        });
+
+    it('is stable per username and case-sensitive', async function () {
+      await plugin.getAuthorId('getAuthorId', {user: {username: 'Alice', headerauth: true}});
+      await plugin.getAuthorId('getAuthorId', {user: {username: 'Alice', headerauth: true}});
+      await plugin.getAuthorId('getAuthorId', {user: {username: 'alice', headerauth: true}});
+      assert.equal(mappers.length, 3);
+      assert.equal(mappers[0], mappers[1], 'the same username maps to the same mapper');
+      assert.notEqual(mappers[0], mappers[2], 'usernames stay case-sensitive');
+    });
+
+    it('gives two usernames that share a prefix different mappers', async function () {
+      await plugin.getAuthorId('getAuthorId', {user: {username: 'alice', headerauth: true}});
+      await plugin.getAuthorId('getAuthorId', {user: {username: 'alice2', headerauth: true}});
+      assert.notEqual(mappers[0], mappers[1]);
+    });
+  });
+
+  describe('recognition of unmarked session users', function () {
+    const sessionOf = (user) => ({user});
+
+    it('treats a session user that still carries a password as its own', function () {
+      // Core's password login deletes the password from the session user, so such
+      // a session was not created by it: an older version of this plugin stored
+      // the settings.users entry itself.
+      const session = sessionOf({username: 'admin', is_admin: true, password: 'hunter2'});
+      plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+      assert.equal(session.user, undefined, 'a stale admin session does not survive');
+    });
+
+    it('treats the session of a configured user without a password as its own',
+        async function () {
+          await loadSettings({trustProxy: true, users: {admin: {is_admin: true}}});
+          const session = sessionOf({username: 'admin', is_admin: true});
+          plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+          assert.equal(session.user, undefined);
+        });
+
+    it('leaves the session of a configured user with a usable password alone',
+        async function () {
+          await loadSettings({trustProxy: true, users: {bob: {password: 'hunter2'}}});
+          const session = sessionOf({username: 'bob'});
+          plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+          assert.equal(session.user.username, 'bob');
+        });
+
+    it('does not treat a session user with other properties as its own', function () {
+      // No positive evidence and a shape that this plugin never produced: another
+      // authentication plugin's session user. It is only removed when the header
+      // positively names somebody else (tested above).
+      const session = sessionOf({username: 'bob', dn: 'uid=bob,dc=example', groups: ['staff']});
+      plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+      assert.equal(session.user.username, 'bob');
+    });
+  });
+
+  describe('socketio hook', function () {
+    // Minimal stand-ins for a socket.io Server and its namespaces: only the parts
+    // this plugin uses.
+    const fakeNamespace = () => ({
+      middlewares: [], connections: [],
+      use(fn) { this.middlewares.push(fn); return this; },
+      on(event, fn) { if (event === 'connection') this.connections.push(fn); return this; },
+    });
+
+    const fakeIo = (names = ['/', '/settings', '/pluginfw/installer']) => {
+      const namespaces = {};
+      for (const name of names) namespaces[name] = fakeNamespace();
+      return {namespaces, of: (name) => (name in namespaces ? namespaces[name] : null)};
+    };
+
+    const connectSocket = (io, namespaceName, sessionID) => {
+      const socket = {
+        request: {sessionID}, nsp: {name: namespaceName}, sent: [], disconnected: [],
+        emit(event, data) { this.sent.push([event, data]); },
+        disconnect(remote) { this.disconnected.push(remote); },
+        once(event, fn) { if (event === 'disconnect') this.onDisconnect = fn; },
+      };
+      for (const listener of io.namespaces[namespaceName].connections) listener(socket);
+      return socket;
+    };
+
+    // Runs the middleware the plugin added last, the way socket.io would.
+    const handshake = (namespace, socket) => new Promise((resolve) => {
+      const fns = namespace.middlewares;
+      fns[fns.length - 1](socket, (err) => resolve(err));
+    });
+
+    const socketRequest = (headers, user, sessionID = 'sess-1') => ({
+      headers, session: {user}, sessionID,
+    });
+
+    beforeEach(function () {
+      return loadSettings(original);
+    });
+
+    it('checks every namespace Etherpad creates', function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      for (const name of Object.keys(io.namespaces)) {
+        assert.equal(io.namespaces[name].middlewares.length, 1, `${name} has a check`);
+        assert.equal(io.namespaces[name].connections.length, 1, `${name} tracks sockets`);
+      }
+    });
+
+    it('does not fail when a namespace does not exist', function () {
+      const io = fakeIo(['/']);
+      assert.doesNotThrow(() => plugin.socketio('socketio', {io}));
+      assert.equal(io.namespaces['/'].middlewares.length, 1);
+    });
+
+    it('accepts a handshake that names the session user', async function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = {request: socketRequest({'x-authenticated-user': 'bob'},
+          {username: 'bob', headerauth: true})};
+      assert.equal(await handshake(io.namespaces['/settings'], socket), undefined);
+    });
+
+    it('rejects a handshake whose header names another user', async function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = {request: socketRequest({'x-authenticated-user': 'alice'},
+          {username: 'bob', headerauth: true})};
+      const err = await handshake(io.namespaces['/settings'], socket);
+      assert.ok(err instanceof Error, 'the connection is rejected');
+    });
+
+    it('rejects a handshake without a username header', async function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = {request: socketRequest({}, {username: 'bob', headerauth: true})};
+      assert.ok(await handshake(io.namespaces['/'], socket) instanceof Error);
+    });
+
+    it('rejects a handshake whose username header was sent more than once', async function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const request = socketRequest({'x-authenticated-user': 'bob, alice'},
+          {username: 'bob', headerauth: true});
+      request.headersDistinct = {'x-authenticated-user': ['bob', 'alice']};
+      assert.ok(await handshake(io.namespaces['/pluginfw/installer'], {request}) instanceof Error);
+    });
+
+    it('accepts handshakes of sessions that are not ours', async function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = {request: socketRequest({}, {username: 'bob', dn: 'uid=bob'})};
+      assert.equal(await handshake(io.namespaces['/settings'], socket), undefined);
+      const anonymous = {request: socketRequest({}, undefined)};
+      assert.equal(await handshake(io.namespaces['/settings'], anonymous), undefined);
+    });
+
+    it('does nothing when revalidation is disabled', async function () {
+      await loadSettings({trustProxy: true, users: {}, ep_headerauth: {revalidate: false}});
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      // No middleware and no tracking: every handshake is accepted, as documented.
+      for (const name of Object.keys(io.namespaces)) {
+        assert.equal(io.namespaces[name].middlewares.length, 0, name);
+        assert.equal(io.namespaces[name].connections.length, 0, name);
+      }
+    });
+
+    it('closes the sockets of a session whose HTTP identity changed', function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const padSocket = connectSocket(io, '/', 'sess-1');
+      const adminSocket = connectSocket(io, '/settings', 'sess-1');
+      const otherSocket = connectSocket(io, '/', 'sess-2');
+      const req = {headers: {'x-authenticated-user': 'alice'}, ip: '127.0.0.1', sessionID: 'sess-1',
+        session: {user: {username: 'bob', headerauth: true}}};
+      plugin.preAuthorize('preAuthorize', {req});
+      assert.deepEqual(padSocket.sent, [['message', {accessStatus: 'deny'}]]);
+      assert.deepEqual(padSocket.disconnected, [true]);
+      // The admin namespace has no 'message' event, so it is only disconnected.
+      assert.deepEqual(adminSocket.sent, []);
+      assert.deepEqual(adminSocket.disconnected, [true]);
+      assert.deepEqual(otherSocket.sent, [], 'another session is untouched');
+      assert.deepEqual(otherSocket.disconnected, []);
+    });
+
+    it('closes the sockets of a session that lost its header', function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = connectSocket(io, '/', 'sess-1');
+      const req = {headers: {}, ip: '127.0.0.1', sessionID: 'sess-1',
+        session: {user: {username: 'bob', headerauth: true}}};
+      plugin.preAuthorize('preAuthorize', {req});
+      assert.deepEqual(socket.disconnected, [true]);
+    });
+
+    it('stops tracking a socket that disconnected', function () {
+      const io = fakeIo();
+      plugin.socketio('socketio', {io});
+      const socket = connectSocket(io, '/', 'sess-1');
+      socket.onDisconnect();
+      const req = {headers: {'x-authenticated-user': 'alice'}, ip: '127.0.0.1',
+        sessionID: 'sess-1', session: {user: {username: 'bob', headerauth: true}}};
+      plugin.preAuthorize('preAuthorize', {req});
+      assert.deepEqual(socket.disconnected, [], 'a closed socket is not touched again');
+    });
+  });
+
+  describe('dropped messages', function () {
+    const deniedSocket = (sessionUser, headers) => ({
+      id: 'socket-id', nsp: {name: '/'}, sent: [], disconnected: [],
+      client: {request: {session: {user: sessionUser}, headers}},
+      emit(event, data) { this.sent.push([event, data]); },
+      disconnect(remote) { this.disconnected.push(remote); },
+    });
+
+    it('tells the client that access is denied instead of hanging', async function () {
+      const socket = deniedSocket({username: 'bob', headerauth: true},
+          {'x-authenticated-user': 'alice'});
+      const result = await plugin.handleMessage('handleMessage',
+          {socket, message: {type: 'CLIENT_READY'}});
+      assert.equal(result, null, 'core drops the message');
+      assert.deepEqual(socket.sent, [['message', {accessStatus: 'deny'}]]);
+      assert.deepEqual(socket.disconnected, [true]);
+    });
+
+    it('handles a message type it cannot print', async function () {
+      const socket = deniedSocket({username: 'bob', headerauth: true}, {});
+      const result = await plugin.handleMessage('handleMessage',
+          {socket, message: {type: {toString: null, valueOf: null}}});
+      assert.equal(result, null);
+      assert.deepEqual(socket.disconnected, [true]);
+    });
+  });
+
+  describe('configured header names', function () {
+    it('lowercases a header name configured with upper case letters', async function () {
+      await loadSettings({trustProxy: true, users: {},
+        ep_headerauth: {username_header: 'X-Authenticated-User',
+          displayname_header: 'X-Authenticated-Name'}});
+      // Node lowercases the names of incoming headers.
+      const req = reqWithHeaders({'x-authenticated-user': 'alice',
+        'x-authenticated-name': 'Alice A.'});
+      assert.deepEqual(await authenticate(req), [true]);
+      assert.equal(req.session.user.username, 'alice');
+      assert.equal(req.session.user.displayname, 'Alice A.');
+    });
+
+    it('falls back to the default when the configured name is not a string', async function () {
+      await loadSettings({trustProxy: true, users: {}, ep_headerauth: {username_header: 42}});
+      const req = reqWithHeaders({'x-authenticated-user': 'alice'});
+      assert.deepEqual(await authenticate(req), [true]);
+    });
+
+    it('rejects a username containing a C1 control character', async function () {
+      const req = reqWithHeaders({'x-authenticated-user': `ali${String.fromCharCode(0x80)}ce`});
+      assert.deepEqual(await authenticate(req), []);
+      assert.equal(req.session.user, undefined);
+    });
+
+    it('ignores a display name containing a C1 control character', async function () {
+      const req = reqWithHeaders({'x-authenticated-user': 'alice',
+        'x-authenticated-name': `Ali${String.fromCharCode(0x9f)}ce`});
+      assert.deepEqual(await authenticate(req), [true]);
+      assert.equal(req.session.user.displayname, undefined);
+    });
+  });
+
 });

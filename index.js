@@ -14,6 +14,8 @@
 // implied. See the License for the specific language governing
 // permissions and limitations under the License.
 
+const crypto = require('node:crypto');
+
 const authorManager = require('ep_etherpad-lite/node/db/AuthorManager');
 const {createLogger} = require('ep_plugin_helpers/logger');
 
@@ -25,9 +27,14 @@ const logger = createLogger('ep_headerauth');
 // left alone). The property is stored in the session, so it survives restarts.
 const SESSION_MARKER = 'headerauth';
 
-// Prefix of the author mapper used to tie an author to an SSO username. The
-// resulting database key looks like "mapper2author:headerauth:alice", which is
-// never confused with an author token.
+// Prefix of the author mapper used to tie an author to an SSO username. The rest
+// of the mapper is the SHA-256 hex digest of the username, so the database key
+// "mapper2author:headerauth:<64 hex chars>" is 89 characters long and fits into
+// the 100 character key limit of the SQL backends (ueberdb2's mysql, mssql and
+// postgres drivers reject longer keys) for any accepted username. Two different
+// usernames do not share a mapper: SHA-256 collisions cannot be produced, and
+// the digest is computed over the exact bytes of the username, so usernames stay
+// case-sensitive.
 const AUTHOR_MAPPER_PREFIX = 'headerauth:';
 
 // Usernames that must never be used, even though some of them are harmless as
@@ -39,19 +46,35 @@ const MAX_HEADER_VALUE_LENGTH = 255;
 
 // Properties that core puts on a session user without saying anything about who
 // the user is (core remembers pad authorizations there). They are ignored when
-// deciding whether an unmarked session user was created by an older version of
-// this plugin.
+// deciding whether an unmarked session user looks like one written by an older
+// version of this plugin.
 const NON_IDENTITY_PROPERTIES = new Set(['padAuthorizations']);
 
 // The only properties an older version of this plugin put on the session user it
 // stored in the session (the settings.users entry itself, plus `displayname`).
 const LEGACY_IDENTITY_PROPERTIES = new Set(['username', 'displayname', 'is_admin']);
 
-// Properties of a settings.users entry that must never be copied into a session
-// (they would end up in the session store and in logs).
-const SECRET_PROPERTIES = new Set(['password', 'hash', 'passwordhash', 'hashedpassword']);
+// Properties of a settings.users entry that this plugin copies into the session
+// user it builds. Etherpad core reads is_admin (webaccess.ts, adminsettings.ts),
+// readOnly (webaccess.ts, SecurityManager.ts) and canCreate (SecurityManager.ts);
+// username and displayname are set by this plugin itself. Everything else in the
+// entry -- password, hash, and anything a deployment put there for its own
+// purposes -- is ignored, so no secret can reach the session store or the logs.
+const COPYABLE_USER_PROPERTIES = ['is_admin', 'readOnly', 'canCreate'];
+
+// The socket.io namespaces Etherpad creates. The handshake of a namespace does
+// not pass through webaccess.ts, so each of them gets its own identity check.
+// Guarded everywhere: older cores may not have all of them.
+const SOCKET_NAMESPACES = ['/', '/settings', '/pluginfw/installer'];
 
 let settings;
+
+// The socket.io server, from the socketio hook. Null until then (and in tests).
+let io = null;
+
+// sessionID -> the sockets of that session, across all namespaces. Used to close
+// the sockets of a session whose HTTP identity changed.
+const socketsBySession = new Map();
 
 // Returns this plugin's settings. Never nullish.
 const pluginSettings = () => ((settings != null && settings.ep_headerauth) || {});
@@ -63,35 +86,74 @@ const revalidateEnabled = () => pluginSettings().revalidate !== false;
 // is false.
 const authorFromUsernameEnabled = () => pluginSettings().author_from_username !== false;
 
-// True if the given session user belongs to this plugin: either because this
-// version marked it, or because it was created by an older version of this
-// plugin, which stored the settings.users entry itself in the session and set
-// only `username` and optionally `displayname` on it (see the upgrade note in
-// README.md). Sessions created by core's built-in password authentication are
-// left alone: core only authenticates a username that is a key of
-// settings.users, so those deployments keep their sessions.
-const isPluginSessionUser = (user) => {
-  if (user == null || typeof user !== 'object') return false;
-  if (user[SESSION_MARKER] === true) return true;
-  if (typeof user.username !== 'string') return false;
+// True if obj has the given own property (any value, including undefined).
+const hasOwn = (obj, name) => (obj != null && Object.prototype.hasOwnProperty.call(obj, name));
+
+// True if a settings.users entry has a password that core's built-in password
+// authentication could use: webaccess.ts refuses a login whose
+// settings.users[username].password is missing, not a string, or empty.
+const hasUsablePassword = (entry) => {
+  if (!hasOwn(entry, 'password')) return false;
+  const password = entry.password;
+  return typeof password === 'string' && password !== '';
+};
+
+// True when an unmarked session user cannot have been created by core's built-in
+// password authentication (webaccess.ts): that path stores a shallow copy of the
+// settings.users entry with `password` deleted, so
+//
+//   * a session user that still carries a `password` property was not created by
+//     it, and
+//   * neither can one have been created for a username whose settings.users entry
+//     has no usable password, because such a login would be refused.
+//
+// This is the positive evidence used to recognise sessions written by versions of
+// this plugin that did not mark them (see README.md, "Upgrading").
+const notFromCorePasswordLogin = (user) => {
+  if (hasOwn(user, 'password')) return true;
   const users = settings != null ? settings.users : null;
-  if (users != null && typeof users === 'object' &&
-      Object.prototype.hasOwnProperty.call(users, user.username)) return false;
+  if (users == null || typeof users !== 'object') return false;
+  if (!hasOwn(users, user.username)) return false;
+  return !hasUsablePassword(users[user.username]);
+};
+
+// True if the shape of an unmarked session user matches the object an older
+// version of this plugin stored: the settings.users entry itself (which for a
+// user that is not configured in settings.users is an empty object) plus
+// `username`, optionally `displayname` and `is_admin`, plus whatever Etherpad
+// adds while browsing pads. This is a heuristic, not proof -- see README.md,
+// "Upgrading from 1.1.x and earlier", for what it cannot rule out.
+const looksLikeLegacySessionUser = (user) => {
+  const users = settings != null ? settings.users : null;
+  if (users != null && typeof users === 'object' && hasOwn(users, user.username)) return false;
   return Object.keys(user)
       .filter((key) => !NON_IDENTITY_PROPERTIES.has(key))
       .every((key) => LEGACY_IDENTITY_PROPERTIES.has(key));
 };
 
+// True if the given session user belongs to this plugin: either because this
+// version marked it, or because an older version wrote it. An unmarked session
+// user of an older version is recognised by positive evidence (it could not have
+// been created by core's password authentication) or by its shape. Sessions that
+// match neither are left alone.
+const isPluginSessionUser = (user) => {
+  if (user == null || typeof user !== 'object') return false;
+  if (user[SESSION_MARKER] === true) return true;
+  if (typeof user.username !== 'string' || user.username === '') return false;
+  return notFromCorePasswordLogin(user) || looksLikeLegacySessionUser(user);
+};
+
 // Normalizes a header value. Returns null when the value is missing, arrived as
 // an array (duplicate headers), is not a string, is empty, contains control
-// characters, or is longer than MAX_HEADER_VALUE_LENGTH.
+// characters (C0 and C1, which cannot appear in a header value anyway and would
+// end up in logs), or is longer than MAX_HEADER_VALUE_LENGTH.
 const normalizeHeaderValue = (value) => {
   if (value == null) return null;
   if (Array.isArray(value)) return null;
   if (typeof value !== 'string') return null;
   if (value.length === 0 || value.length > MAX_HEADER_VALUE_LENGTH) return null;
   // eslint-disable-next-line no-control-regex
-  if (/[\x00-\x1f\x7f]/.test(value)) return null;
+  if (/[\x00-\x1f\x7f-\x9f]/.test(value)) return null;
   return value;
 };
 
@@ -127,6 +189,20 @@ const isSafeUsername = (username) => {
   return true;
 };
 
+// Renders a client-controlled value for a log message: JSON-encoded (so quotes,
+// newlines and control characters cannot break out of the value) and capped.
+const describeValue = (value) => {
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch (err) {
+    text = null;
+  }
+  if (typeof text !== 'string') text = '[unprintable]';
+  if (text.length > 64) text = `${text.slice(0, 64)}...`;
+  return text;
+};
+
 // Copies a value out of the settings object so that per-session writes cannot
 // reach the shared configuration. Nested plain objects and arrays are copied
 // too; anything else (and anything deeper than a few levels) is taken as is.
@@ -141,18 +217,18 @@ const cloneValue = (value, depth = 0) => {
   return value;
 };
 
-// Builds a NEW session user object for the given username. Configured properties
-// (is_admin, ...) of a matching settings.users entry are copied, secret
-// properties are not, and the shared settings object is never modified.
+// Builds a NEW session user object for the given username. Only the documented
+// core properties of a matching settings.users entry are copied (is_admin,
+// readOnly, canCreate); secrets and everything else are dropped, and the shared
+// settings object is never modified.
 const buildSessionUser = (username, displayname) => {
   const users = settings != null ? settings.users : null;
   const configured = (users != null && typeof users === 'object' &&
-      Object.prototype.hasOwnProperty.call(users, username)) ? users[username] : null;
+      hasOwn(users, username)) ? users[username] : null;
   const user = {};
   if (configured != null && typeof configured === 'object') {
-    for (const key of Object.keys(configured)) {
-      if (SECRET_PROPERTIES.has(key.toLowerCase())) continue;
-      user[key] = cloneValue(configured[key]);
+    for (const key of COPYABLE_USER_PROPERTIES) {
+      if (hasOwn(configured, key)) user[key] = cloneValue(configured[key]);
     }
   }
   user.username = username;
@@ -184,6 +260,92 @@ const getRequestToken = (req) => {
   return readCookie(req.headers != null ? req.headers.cookie : null, `${prefix}token`);
 };
 
+// The id of the express session behind a request or a socket handshake request.
+const getSessionID = (req) => {
+  if (req == null) return null;
+  if (typeof req.sessionID === 'string' && req.sessionID !== '') return req.sessionID;
+  if (req.session != null && typeof req.session.id === 'string' && req.session.id !== '') {
+    return req.session.id;
+  }
+  return null;
+};
+
+// Closes one socket. A pad socket is told that access is denied first, with the
+// same message core sends when it refuses a user (PadMessageHandler.ts emits
+// {accessStatus: 'deny'} on the 'message' event), so the pad shows its normal
+// "no access" state instead of hanging.
+const closeSocket = (socket) => {
+  try {
+    if (socket == null) return;
+    const namespace = socket.nsp != null ? socket.nsp.name : null;
+    if (namespace == null || namespace === '/') socket.emit('message', {accessStatus: 'deny'});
+    socket.disconnect(true);
+  } catch (err) {
+    logger.warn(`Failed to close a socket.io connection: ${err.message}`);
+  }
+};
+
+// Closes every socket that belongs to the given session. Called when an HTTP
+// request shows that the identity of the session changed: the sockets that are
+// still open were opened by the previous identity and keep working otherwise.
+const closeSocketsOfSession = (sessionID) => {
+  if (sessionID == null) return;
+  const sockets = socketsBySession.get(sessionID);
+  socketsBySession.delete(sessionID);
+  if (sockets == null || sockets.size === 0) return;
+  logger.info(`Closing ${sockets.size} socket.io connection(s) of a session whose identity ` +
+              'changed');
+  for (const socket of [...sockets]) closeSocket(socket);
+};
+
+// Remembers the sockets of a session so that they can be closed later. Registered
+// as a 'connection' listener, so only connections that passed the middleware (and
+// therefore have a session) are tracked.
+const trackSocket = (socket) => {
+  try {
+    const sessionID = getSessionID(socket.request);
+    if (sessionID == null || typeof socket.once !== 'function') return;
+    let sockets = socketsBySession.get(sessionID);
+    if (sockets == null) {
+      sockets = new Set();
+      socketsBySession.set(sessionID, sockets);
+    }
+    sockets.add(socket);
+    socket.once('disconnect', () => {
+      sockets.delete(socket);
+      if (sockets.size === 0) socketsBySession.delete(sessionID);
+    });
+  } catch (err) {
+    logger.warn(`Failed to track a socket.io connection: ${err.message}`);
+  }
+};
+
+// socket.io middleware for one namespace: rejects a handshake whose session user
+// is one of ours but whose identity headers no longer name that user. The
+// handshake does not go through webaccess.ts, so without this check a stale
+// session cookie would be accepted by the admin namespaces too. Core registers
+// its session middleware before calling the socketio hook, and middlewares run in
+// registration order, so socket.request.session is loaded here.
+const identityMiddleware = (socket, next) => {
+  try {
+    if (!revalidateEnabled()) return next();
+    const req = socket.request;
+    const user = req != null && req.session != null ? req.session.user : null;
+    if (!isPluginSessionUser(user)) return next();
+    const username = readIdentityHeader(req, pluginSettings().username_header);
+    if (username != null && username === user.username) return next();
+    const reason = username == null ? 'the username header is missing or invalid' :
+        'the username header names a different user';
+    logger.warn(`Rejected socket.io connection to ${describeValue(socket.nsp?.name)}: ` +
+                reason);
+    // Fail closed: a connection whose identity cannot be checked is not accepted.
+    return next(new Error('identity mismatch'));
+  } catch (err) {
+    logger.warn(`Rejecting a socket.io connection: ${err.message}`);
+    return next(new Error('identity check failed'));
+  }
+};
+
 exports.authenticate = (hookName, {req}, cb) => {
   logger.debug('authenticate');
   if (!settings.trustProxy) {
@@ -196,9 +358,9 @@ exports.authenticate = (hookName, {req}, cb) => {
   if (username == null) {
     logger.warn(`authenticate: Failed authentication from IP ${req.ip}: ` +
                 `the ${hs.username_header} header is missing or invalid`);
-    for (const hdr of Object.keys(req.headers)) {
-      logger.debug(`authenticate: Header: ${hdr}: ${req.headers[hdr]}`);
-    }
+    // Header values are not logged: they include cookies and credentials.
+    const names = Object.keys(req.headers != null ? req.headers : {}).join(', ');
+    logger.debug(`authenticate: Headers received: ${names.slice(0, 500)}`);
     return cb([]);
   }
   if (!isSafeUsername(username)) {
@@ -224,22 +386,30 @@ exports.authenticate = (hookName, {req}, cb) => {
 exports.preAuthorize = (hookName, {req}) => {
   logger.debug('preAuthorize');
   if (!revalidateEnabled()) return [];
-  const user = req.session != null ? req.session.user : null;
-  if (!isPluginSessionUser(user)) return [];
+  const session = req.session;
+  const user = session != null ? session.user : null;
+  if (user == null || typeof user !== 'object') return [];
   const hs = pluginSettings();
   const username = readIdentityHeader(req, hs.username_header);
-  if (username === user.username) {
-    // Pick up a changed display name right away instead of waiting for the
-    // session to end. A missing or invalid display name header leaves the stored
-    // one alone.
-    const displayname = readIdentityHeader(req, hs.displayname_header);
-    if (displayname != null && displayname !== user.displayname) {
-      logger.debug(`preAuthorize: Updating the display name of ${username} ` +
-                  `(${user.displayname}) to ${displayname}`);
-      user.displayname = displayname;
+  const ours = isPluginSessionUser(user);
+  if (username != null && username === user.username) {
+    if (ours) {
+      // Pick up a changed display name right away instead of waiting for the
+      // session to end. A missing or invalid display name header leaves the
+      // stored one alone.
+      const displayname = readIdentityHeader(req, hs.displayname_header);
+      if (displayname != null && displayname !== user.displayname) {
+        logger.debug(`preAuthorize: Updating the display name of ${username} ` +
+                    `(${user.displayname}) to ${displayname}`);
+        user.displayname = displayname;
+      }
     }
     return [];
   }
+  // A session that is not ours is only removed when the header positively names
+  // somebody else: removing it without a header would make another authentication
+  // plugin log its user in again on every request.
+  if (!ours && (username == null || typeof user.username !== 'string')) return [];
   if (username == null) {
     logger.info(`preAuthorize: Removing session user ${user.username}: ` +
                 'the username header is missing or invalid');
@@ -247,10 +417,43 @@ exports.preAuthorize = (hookName, {req}) => {
     logger.info(`preAuthorize: Removing session user ${user.username}: ` +
                 `the username header names ${username}`);
   }
+  const sessionID = getSessionID(req);
   // Remove the whole user object so that none of the old user's per-session data
   // (displayname, padAuthorizations, ...) survives.
   delete req.session.user;
+  // Sockets that are already open belong to the old identity.
+  closeSocketsOfSession(sessionID);
   return [];
+};
+
+// Registers the socket.io identity check. The socketio hook runs after core has
+// created its namespaces and registered its own middleware, so appending a
+// middleware to each namespace runs it after the session has been loaded. Note
+// that socket.io's Server#use() only adds to the default namespace, so every
+// namespace has to be handled separately.
+exports.socketio = (hookName, {io: _io}) => {
+  io = _io;
+  if (_io == null || typeof _io.of !== 'function') {
+    logger.warn('socketio: no socket.io server in the hook context; ' +
+                'socket.io handshakes are not checked');
+    return;
+  }
+  if (!revalidateEnabled()) {
+    logger.debug('socketio: revalidation is disabled');
+    return;
+  }
+  for (const name of SOCKET_NAMESPACES) {
+    try {
+      const namespace = _io.of(name);
+      if (namespace == null || typeof namespace.use !== 'function') continue;
+      namespace.use(identityMiddleware);
+      if (typeof namespace.on === 'function') namespace.on('connection', trackSocket);
+    } catch (err) {
+      // Older cores may not have all of the namespaces. Never fail the startup.
+      logger.warn(`socketio: could not check the ${describeValue(name)} namespace: ` +
+                  `${err.message}`);
+    }
+  }
 };
 
 exports.handleMessage = async (hookName, {socket, message, sessionInfo}) => {
@@ -265,12 +468,15 @@ exports.handleMessage = async (hookName, {socket, message, sessionInfo}) => {
   // The socket handshake carries the headers of the page load that opened it. If
   // they no longer match the session user, the socket belongs to somebody else:
   // drop the message (core drops a message when a handleMessage hook returns
-  // null). Reloading the page goes through preAuthorize/authenticate again.
+  // null), tell the client that access is denied -- otherwise the pad just keeps
+  // loading -- and close the socket. Reloading the page goes through
+  // preAuthorize/authenticate again.
   if (revalidateEnabled() && isPluginSessionUser(user)) {
     const username = readIdentityHeader(req, pluginSettings().username_header);
     if (username !== user.username) {
-      logger.warn(`handleMessage: Dropping ${message.type} message from socket ${socket.id}: ` +
+      logger.warn(`handleMessage: Dropping a ${describeValue(message.type)} message: ` +
                   'the identity headers do not match the session user');
+      closeSocket(socket);
       return null;
     }
   }
@@ -302,7 +508,8 @@ exports.handleMessage = async (hookName, {socket, message, sessionInfo}) => {
       logger.debug('handleMessage: No author ID and no token; leaving the author name alone');
       return;
     }
-    logger.debug(`handleMessage: getting author ID for token ${token}`);
+    // The token identifies an author and must not be logged.
+    logger.debug('handleMessage: Resolving the author ID from the request');
     authorId = await authorManager.getAuthorId(token, user);
   }
   if (authorId == null) return;
@@ -321,8 +528,9 @@ exports.getAuthorId = async (hookName, context) => {
   if (user == null || user[SESSION_MARKER] !== true) return;
   const {username} = user;
   if (!isSafeUsername(username)) return;
-  const mapper = `${AUTHOR_MAPPER_PREFIX}${username}`;
-  logger.debug(`getAuthorId: Mapping ${mapper} to an author`);
+  const mapper = `${AUTHOR_MAPPER_PREFIX}${
+      crypto.createHash('sha256').update(username, 'utf8').digest('hex')}`;
+  logger.debug('getAuthorId: Mapping the username to an author');
   const author = await authorManager.createAuthorIfNotExistsFor(mapper);
   if (author == null || author.authorID == null) return;
   return author.authorID;
@@ -337,8 +545,19 @@ exports.loadSettings = (hookName, {settings: _settings}, cb) => {
     delete settings.headerauth;
   }
   const hs = settings.ep_headerauth;
-  if (hs.username_header == null) hs.username_header = 'x-authenticated-user';
-  if (hs.displayname_header == null) hs.displayname_header = 'x-authenticated-name';
+  // Node lowercases the names of incoming headers, so a configured header name
+  // with upper case letters would never match. Normalize once, here.
+  for (const [name, defaultValue] of [['username_header', 'x-authenticated-user'],
+    ['displayname_header', 'x-authenticated-name']]) {
+    const value = hs[name] == null ? defaultValue : hs[name];
+    if (typeof value !== 'string' || value === '') {
+      logger.warn(`The ep_headerauth.${name} setting must be a non-empty string; ` +
+                  `using ${defaultValue}`);
+      hs[name] = defaultValue;
+    } else {
+      hs[name] = value.toLowerCase();
+    }
+  }
   for (const [name, defaultValue] of [['revalidate', true], ['author_from_username', true]]) {
     if (hs[name] == null) {
       hs[name] = defaultValue;
