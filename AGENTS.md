@@ -52,6 +52,6 @@ pnpm --filter ep_etherpad-lite run test-ui
 
 ## Quick reference: hooks declared in `ep.json`
 
-* Server: `authenticate`, `handleMessage`, `loadSettings`
+* Server: `authenticate`, `getAuthorId`, `handleMessage`, `loadSettings`, `preAuthorize`
 
 When adding a hook, register it in both `ep.json` *and* the matching `exports.<hook> = ...` in the JS file.
