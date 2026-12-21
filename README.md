@@ -64,17 +64,25 @@ with the user stored in the session. Exactly what is checked, and when:
   positively names somebody else; see "Upgrading from 1.1.x and earlier".
 * **On every new socket.io connection** (`socketio` hook): the handshake of a
   namespace does not go through Etherpad's HTTP access check, so each namespace
-  (`/`, `/settings`, `/pluginfw/installer`) gets its own check. A connection
-  whose session user belongs to this plugin but whose handshake headers are
-  missing, invalid, sent more than once, or name a different user is rejected.
+  (`/`, `/settings`, `/pluginfw/installer`) gets its own check, using the same
+  rule as the HTTP check above. A connection whose session user belongs to this
+  plugin but whose handshake headers are missing, invalid, sent more than once,
+  or name a different user is rejected; a connection whose session was created by
+  another authentication method is rejected when the header names somebody else.
 * **When an HTTP request shows that the identity changed**: the sockets that are
   already open belong to the previous identity, so they are closed. A pad socket
   is first told that access is denied, so the pad shows its normal "no access"
-  state instead of loading forever.
-* **On every socket.io message** (`handleMessage` hook, second line of defence):
-  if the headers of the handshake that opened the socket do not match the session
-  user, the message is dropped, the socket is told that access is denied and the
-  socket is closed. Reloading the page goes through the HTTP check above.
+  state instead of loading forever. Sockets are tracked by the session id they
+  connected with, and they are only closed when such an HTTP request arrives:
+  **a tab that is left open and sends no further HTTP request keeps working as
+  the user who opened it**, until its socket is closed for another reason or the
+  page is reloaded.
+* **On messages of an existing socket** (`handleMessage` hook, second line of
+  defence): a socket keeps the headers of the handshake that opened it, so this
+  check compares those with the session user and cannot see an SSO change that
+  happened after the handshake. When they do not match, the message is dropped,
+  the socket is told that access is denied and the socket is closed. Reloading
+  the page goes through the HTTP check above.
 
 Set `"revalidate": false` if your proxy only sends the headers on some requests
 (for example only on the initial page load). Turning it off means an existing
@@ -82,6 +90,27 @@ session keeps working with whatever identity it was created with: a browser that
 stops sending the header, or that gets a header for another user, keeps its old
 session until the session expires or the user logs out. That is the behaviour of
 ep_headerauth 1.1.x and earlier.
+
+## Upgrade notes / behaviour changes
+
+For release notes:
+
+* **Re-validation is on by default.** The proxy must send the username header on
+  *every* request it forwards, including the `/socket.io/` requests that open a
+  pad connection. If it does not, pads fail to connect and requests are refused
+  with 401. Set `"revalidate": false` in `ep_headerauth` to go back to the
+  1.1.x behaviour (see "Re-validation").
+* **Every user gets a new author** the first time they connect: a new colour, and
+  earlier edits stay attributed to their old author. Set
+  `"author_from_username": false` to keep the token-based authors.
+* **Only `is_admin`, `readOnly` and `canCreate` are copied** from a matching
+  `settings.users` entry into the session user. Plugins that read other
+  per-user properties from `session.user` will no longer see them for
+  header-authenticated users.
+* **Users authenticate again after upgrading**: sessions written by 1.1.x and
+  earlier are re-validated like new ones, so most browsers have to load Etherpad
+  again once. Deleting the stored sessions (`sessionstorage:*` records) achieves
+  the same thing deterministically.
 
 ## Upgrading from 1.1.x and earlier
 
@@ -118,8 +147,10 @@ What this cannot rule out:
   plugin a session user with an extra property (or run it without this plugin's
   re-validation) if that matters.
 * Independently of the above, **any** session — whoever created it — is removed
-  when a valid username header names a different user. That is what closes stale
-  sessions of privileged users after an upgrade.
+  when a valid username header names a different user, and a socket.io handshake
+  of such a session is rejected. That is what closes stale sessions of privileged
+  users after an upgrade; it does not cover a session whose header is simply
+  missing (see "Re-validation").
 
 If you want certainty rather than inference, delete the stored sessions when you
 upgrade: remove the `sessionstorage:*` records from your session store (all of
@@ -178,8 +209,8 @@ Only the documented Etherpad user properties are copied from a matching
 the session store or in the logs.
 
 Usernames taken from the header are validated: empty values, values longer than
-255 characters, values containing control characters (C0 `\x00-\x1f`, DEL and
-C1 `\x80-\x9f`), headers sent more than once
+255 characters, values containing a C0 control character (`\x00-\x1f`) or DEL
+(`\x7f`), headers sent more than once
 (Node joins repeated headers into one comma-separated string, so `x-authenticated-user:
 alice` plus `x-authenticated-user: bob` would arrive as `alice, bob`), and values
 naming prototype properties (`__proto__`, `constructor`, `prototype`, `toString`,
@@ -187,6 +218,14 @@ naming prototype properties (`__proto__`, `constructor`, `prototype`, `toString`
 not rejected, because LDAP distinguished names used as usernames contain commas.
 Header names configured in `settings.json` are lowercased, because Node lowercases
 the names of incoming headers.
+
+Non-ASCII names are accepted: Node decodes header bytes as Latin-1, so a UTF-8
+name arrives as one character per byte. The **display name** is re-decoded from
+those bytes as UTF-8 when that produces different, well-formed text, so a proxy
+that sends `X-Authenticated-Name: Weiß` as UTF-8 shows `Weiß` rather than
+mojibake; a value that is not valid UTF-8 is kept exactly as received. The
+**username** is never re-decoded: it is an identity key, and changing its bytes
+would change who existing users are.
 
 ## Installation
 
