@@ -54,10 +54,10 @@ cookie is re-issued on every response.
 With `revalidate: true` (the default) the plugin compares the username header
 with the user stored in the session. Exactly what is checked, and when:
 
-* **On every HTTP request** (`preAuthorize` hook): if the header names a
-  different user, or is missing, the session user is removed. Etherpad then runs
-  the normal authentication flow, which logs the new user in, or fails the
-  request when there is no header. A header that is present but cannot be used
+* **On every HTTP request that Etherpad access-checks** (`preAuthorize` hook):
+  if the header names a different user, or is missing, the session user is
+  removed. Etherpad then runs the normal authentication flow, which logs the new
+  user in, or fails the request when there is no header. A header that is present but cannot be used
   (empty, longer than 255 characters, containing a control character, sent more
   than once) counts as naming somebody else, so it removes the session user too.
   If the header still names the same user, the stored display name is refreshed
@@ -65,7 +65,11 @@ with the user stored in the session. Exactly what is checked, and when:
   effect without waiting for the session to end (a missing display name header
   leaves the stored one alone). A session that is not recognised as belonging to
   this plugin is only removed when the header names somebody else or is present
-  but unusable; see "Upgrading from 1.1.x and earlier".
+  but unusable; see "Upgrading from 1.1.x and earlier". Note that Etherpad
+  answers a few requests before any access check runs -- `GET /pad-socket-token`
+  and the bootstrap resources `/padbootstrap-*.min.js`,
+  `/timeSliderBootstrap-*.min.js` and `/manifest.json` -- so those are never
+  checked by this plugin (they carry no user data).
 * **On every new socket.io connection** (`socketio` hook): the handshake of a
   namespace does not go through Etherpad's HTTP access check, so every namespace
   gets its own check, using the same rule as the HTTP check above. That is
@@ -76,7 +80,13 @@ with the user stored in the session. Exactly what is checked, and when:
   belongs to this plugin but whose handshake header is missing, unusable, sent
   more than once, or names a different user is rejected; a connection whose
   session was created by another authentication method is rejected when the
-  header names somebody else or is present but unusable.
+  header names somebody else or is present but unusable. The same check runs
+  again in the namespace's `connection` handler, which socket.io calls after all
+  middlewares: a namespace another plugin creates is announced by socket.io
+  inside `Server.of()`, i.e. before that plugin can register its own middleware,
+  so our middleware can be the first one on it and see no session yet. A socket
+  whose session turns out to be stale there is closed (a pad socket is told that
+  access is denied first); sockets that pass are tracked as described below.
 * **When an HTTP request shows that the identity changed**: the sockets that are
   already open belong to the previous identity, so they are closed. A pad socket
   is first told that access is denied, so the pad shows its normal "no access"
@@ -109,11 +119,15 @@ For release notes:
   pad connection. If it does not, pads fail to connect and requests are refused
   with 401. Set `"revalidate": false` in `ep_headerauth` to go back to the
   1.1.x behaviour (see "Re-validation").
-* **Every user gets a new author**: existing sessions are rebuilt on the next
+* **Most users get a new author**: existing sessions are rebuilt on the next
   request (see below), and the author is then mapped from the username, so the
   cursor and the text get a new colour while earlier edits stay attributed to the
-  old author. Set `"author_from_username": false` to keep the token-based
-  authors.
+  old author. This does not cover a session this plugin cannot recognise as its
+  own -- for example the session of a user configured in `settings.users` with a
+  `password` or `hash`, or one written by another authentication plugin: such a
+  session keeps its token-based author until that user logs in again through the
+  header. Set `"author_from_username": false` to keep the token-based authors
+  everywhere.
 * **Only `is_admin`, `readOnly` and `canCreate` are copied** from a matching
   `settings.users` entry into the session user. Plugins that read other
   per-user properties from `session.user` will no longer see them for
@@ -137,10 +151,15 @@ session user is treated as one of this plugin's own when either
 
 * it carries positive evidence that Etherpad's built-in password authentication
   did not create it — it still has a `password` property (that path deletes it),
-  or its username is a key of `settings.users` whose entry has no usable
-  `password` (such a login would be refused) — or
+  or its username is a key of `settings.users` whose entry has neither a
+  `password` nor a `hash` property at all (a login for such a user would be
+  refused). The test is the presence of the property, not its value: an entry
+  with `"password": ""` or `"hash": ""` counts as a user that may have logged in
+  with a secret, so such a session is left alone when no header arrives and is
+  only removed when the header names somebody else — it is never rebuilt.
 * its shape matches what an older version stored: the `settings.users` entry
-  itself plus `username`, optionally `displayname` and `is_admin`, plus whatever
+  itself plus `username`, optionally `displayname`, `is_admin`, `readOnly` and
+  `canCreate` (exactly the properties core defines for users), plus whatever
   Etherpad adds while browsing pads, and a username that is not a key of
   `settings.users`.
 
@@ -159,9 +178,9 @@ What this cannot rule out:
   own would remove them on every request without a header, which would lock such
   users out of the instance while `revalidate` is on.
 * The shape test is a heuristic. A session user of another authentication plugin
-  that happens to carry only `username`, optionally `displayname`/`is_admin` and
-  a username that is not a key of `settings.users` is treated as one of this
-  plugin's own. It is then removed whenever the header is missing or names
+  that happens to carry only `username`, optionally `displayname`, `is_admin`,
+  `readOnly` or `canCreate`, and a username that is not a key of `settings.users`
+  is treated as one of this plugin's own. It is then removed whenever the header is missing or names
   somebody else, which makes that plugin authenticate again — on **every** such
   request, not just once, if your proxy sends no header at all. Give such a
   plugin a session user with an extra property (or run it without this plugin's

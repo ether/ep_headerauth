@@ -69,6 +69,29 @@ describe(__filename, function () {
     });
   };
 
+  // Records every call of the loaded authenticate hook while `fn` runs and puts
+  // the hook back afterwards. Whether the hook ran at all -- and for which header
+  // user -- shows whether a stale session was replaced, without depending on
+  // Etherpad rotating the session id: rotation is a feature of newer cores only
+  // (core v2.7.3 has no session regeneration at all), so asserting on the cookie
+  // would make this file fail there. The wrapper takes three parameters because
+  // core treats a hook function with fewer as one that does not use a callback.
+  const recordAuthenticate = async (recorded, fn) => {
+    const hooks = pluginDefs.hooks.authenticate || [];
+    const entry = hooks.find((h) => h.part != null && h.part.plugin === 'ep_headerauth');
+    assert.ok(entry != null, 'the plugin is loaded');
+    const real = entry.hook_fn;
+    entry.hook_fn = function (hookName, context, cb) {
+      recorded.push(context.req.headers['x-authenticated-user']);
+      return real(hookName, context, cb);
+    };
+    try {
+      return await fn();
+    } finally {
+      entry.hook_fn = real;
+    }
+  };
+
   // supertest's agent keeps no cookie jar, so the session cookie is captured from
   // the responses and sent back explicitly. `jar` maps a cookie name to its value
   // and is updated with every Set-Cookie the server sends, so a rotated session
@@ -142,19 +165,22 @@ describe(__filename, function () {
   it('replaces the session user when the header names another user', async function () {
     if (!ready) return this.skip();
     const jar = await loginAs('bob');
-    const bobSession = jar.get(sessionCookieName());
-    // Bob's own session cookie, now sent with a header for alice. On a page bob
-    // can already reach Etherpad serves the request from the session and never
-    // looks at the header again, so the only sign that the stale session was
-    // replaced is the rotated session id: without the check bob's session would
-    // be kept and the cookie would not change.
-    const padRes = await send(padUrl, {'x-authenticated-user': 'alice'}, jar);
-    assert.equal(padRes.status, 200);
-    assert.notEqual(jar.get(sessionCookieName()), bobSession,
-        'the session id was rotated when the identity changed');
+    // Bob's own session cookie, now sent with a header for alice. Without the
+    // check Etherpad serves such a request from bob's session and never runs the
+    // authenticate hook again, so what shows the replacement is that the hook ran
+    // -- for alice, not for bob.
+    const recorded = [];
+    await recordAuthenticate(recorded, async () => {
+      const padRes = await send(padUrl, {'x-authenticated-user': 'alice'}, jar);
+      assert.equal(padRes.status, 200);
+    });
+    assert.ok(recorded.length > 0, 'Etherpad authenticated instead of using the session');
+    assert.ok(recorded.every((user) => user === 'alice'),
+        `authenticate ran for the header user, not for ${JSON.stringify(recorded)}`);
     // The session now belongs to alice, who is configured as an admin, so an
     // admin page answers "Authorized". Served from bob's session it would be
-    // refused with 403.
+    // refused with 403. It also proves that whatever cookie the server sent along
+    // the way -- a rotated session id or the original one -- works.
     const res = await send(adminUrl, {'x-authenticated-user': 'alice'}, jar);
     assert.equal(res.status, 200);
     assert.equal(res.text, 'Authorized');
@@ -167,8 +193,16 @@ describe(__filename, function () {
         // The cookie as it was issued, before anything replaced it: the SSO
         // logged out and sends no header at all.
         const original = new Map([[sessionCookieName(), jar.get(sessionCookieName())]]);
-        const res = await send(padUrl, {}, original);
+        // The observable difference is that Etherpad went through its
+        // authentication flow (which fails here) instead of serving the session;
+        // nothing here depends on the session id being rotated.
+        const recorded = [];
+        const res = await recordAuthenticate(recorded, async () => {
+          const response = await send(padUrl, {}, original);
+          return response;
+        });
         assert.equal(res.status, 401, 'the stale session is not served');
+        assert.ok(recorded.length > 0, 'the authentication flow ran');
       });
 
   it('serves the stale session when revalidation is disabled', async function () {
@@ -188,16 +222,28 @@ describe(__filename, function () {
     await reloadSettings();
     try {
       const onJar = await loginAs('bob');
-      const onRes = await send(adminUrl, {'x-authenticated-user': 'alice'}, onJar);
+      const onRecorded = [];
+      const onRes = await recordAuthenticate(onRecorded, async () => {
+        const response = await send(adminUrl, {'x-authenticated-user': 'alice'}, onJar);
+        return response;
+      });
       assert.equal(onRes.status, 403, 'alice replaced bob and is not an admin');
+      assert.ok(onRecorded.length > 0, 'with revalidation on the hook ran for alice');
       settings.ep_headerauth = {...configured, revalidate: false};
       await reloadSettings();
       const offJar = await loginAs('bob');
-      const offRes = await send(adminUrl, {'x-authenticated-user': 'alice'}, offJar);
+      const offRecorded = [];
+      const offRes = await recordAuthenticate(offRecorded, async () => {
+        const response = await send(adminUrl, {'x-authenticated-user': 'alice'}, offJar);
+        return response;
+      });
       assert.equal(offRes.status, 200);
       assert.equal(offRes.text, 'Authorized', 'bob is served from his stale session');
+      assert.deepEqual(offRecorded, [], 'with revalidation off the session is served as is');
     } finally {
-      restore('users');
+      // The value this suite configures; the after() hook restores the one from
+      // before the whole file ran.
+      settings.users = {alice: {is_admin: true}};
       settings.ep_headerauth = {...configured};
       await reloadSettings();
     }

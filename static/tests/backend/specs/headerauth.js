@@ -251,6 +251,44 @@ describe(__filename, function () {
             assert.equal(session.user, undefined);
           });
 
+      it('recognises such a session that carries readOnly and canCreate', async function () {
+        // A settings.users entry of a configured user may carry those two, and an
+        // older version stored the entry itself in the session.
+        const session = sessionOf({username: 'bob', readOnly: true, canCreate: false});
+        plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+        assert.equal(session.user, undefined, 'the session is recognised and removed');
+      });
+
+      it('keeps such a session with readOnly and canCreate for the same user', async function () {
+        const session = sessionOf({username: 'bob', readOnly: true, canCreate: false});
+        plugin.preAuthorize('preAuthorize',
+            {req: reqWithHeaders({'x-authenticated-user': 'bob'}, session)});
+        assert.equal(session.user.headerauth, true, 'it is rebuilt and marked');
+      });
+
+      it('does not rebuild such a session whose username is unsafe', async function () {
+        // The rebuild applies exactly what a fresh login requires, so a stored
+        // session with a username this version would refuse is removed instead of
+        // being kept alive.
+        const properties = Object.getOwnPropertyNames(Object.prototype).length;
+        for (const username of ['__proto__', 'constructor', 'toString']) {
+          const session = sessionOf({username});
+          plugin.preAuthorize('preAuthorize',
+              {req: reqWithHeaders({'x-authenticated-user': username}, session)});
+          assert.equal(session.user, undefined, username);
+        }
+        assert.equal(Object.getOwnPropertyNames(Object.prototype).length, properties,
+            'Object.prototype is untouched');
+      });
+
+      it('does not rebuild such a session when trustProxy is off', async function () {
+        await loadSettings({trustProxy: false, users: {}, ep_headerauth: {revalidate: true}});
+        const session = sessionOf({username: 'bob', displayname: 'Bob Builder'});
+        plugin.preAuthorize('preAuthorize',
+            {req: reqWithHeaders({'x-authenticated-user': 'bob'}, session)});
+        assert.equal(session.user, undefined, 'a login with this configuration is refused');
+      });
+
       it('drops socket messages when the socket headers do not match', async function () {
         const result = await plugin.handleMessage('handleMessage', {
           socket: socketWith({username: 'bob', displayname: 'Bob Builder'},
@@ -629,15 +667,23 @@ describe(__filename, function () {
       return io;
     };
 
-    const connectSocket = (io, namespaceName, sessionID) => {
-      const socket = {
-        request: {sessionID}, nsp: {name: namespaceName}, sent: [], disconnected: [],
-        emit(event, data) { this.sent.push([event, data]); },
-        disconnect(remote) { this.disconnected.push(remote); },
-        once(event, fn) { if (event === 'disconnect') this.onDisconnect = fn; },
-      };
-      for (const listener of io.namespaces[namespaceName].connections) listener(socket);
+    const newSocket = (namespaceName, request) => ({
+      request, nsp: {name: namespaceName}, sent: [], disconnected: [],
+      emit(event, data) { this.sent.push([event, data]); },
+      disconnect(remote) { this.disconnected.push(remote); },
+      once(event, fn) { if (event === 'disconnect') this.onDisconnect = fn; },
+    });
+
+    // Runs the 'connection' listeners of the namespace, which socket.io calls
+    // after every middleware has run.
+    const connect = (io, socket) => {
+      for (const listener of io.namespaces[socket.nsp.name].connections) listener(socket);
       return socket;
+    };
+
+    const connectSocket = (io, namespaceName, sessionID) => {
+      const socket = newSocket(namespaceName, {sessionID});
+      return connect(io, socket);
     };
 
     // Runs the middleware the plugin added last, the way socket.io would.
@@ -782,6 +828,49 @@ describe(__filename, function () {
         assert.equal(io.namespaces[name].connections.length, 0, name);
       }
     });
+
+    it('closes a socket whose session is loaded only after our middleware ran',
+        async function () {
+          // A namespace another plugin creates later: socket.io emits
+          // 'new_namespace' synchronously inside Server#of(), so our middleware is
+          // the first one on that namespace and the session middleware of that
+          // plugin runs after it. The handshake therefore sees no session at all
+          // and cannot be checked there; the 'connection' listener can.
+          const io = fakeIo();
+          plugin.socketio('socketio', {io});
+          const socket = newSocket('/', {headers: {'x-authenticated-user': 'alice'}});
+          assert.equal(await handshake(io.namespaces['/'], socket), undefined,
+              'the middleware has nothing to check yet');
+          // The other plugin's middleware loads the session afterwards.
+          socket.request.session = {user: {username: 'bob', headerauth: true}};
+          connect(io, socket);
+          assert.deepEqual(socket.sent, [['message', {accessStatus: 'deny'}]]);
+          assert.deepEqual(socket.disconnected, [true], 'the socket is closed');
+        });
+
+    it('keeps and tracks a socket whose session is loaded after our middleware ran',
+        async function () {
+          const io = fakeIo();
+          plugin.socketio('socketio', {io});
+          const socket = newSocket('/', {
+            headers: {'x-authenticated-user': 'bob'},
+            sessionID: 'sess-9',
+          });
+          assert.equal(await handshake(io.namespaces['/'], socket), undefined);
+          socket.request.session = {user: {username: 'bob', headerauth: true}};
+          connect(io, socket);
+          assert.deepEqual(socket.disconnected, [], 'the connection is kept');
+          // It is tracked like any other: an HTTP request that shows the identity
+          // changed closes it.
+          const req = {
+            headers: {'x-authenticated-user': 'alice'},
+            ip: '127.0.0.1',
+            sessionID: 'sess-9',
+            session: {user: {username: 'bob', headerauth: true}},
+          };
+          plugin.preAuthorize('preAuthorize', {req});
+          assert.deepEqual(socket.disconnected, [true], 'the socket was tracked');
+        });
 
     it('closes the sockets of a session whose HTTP identity changed', async function () {
       const io = fakeIo();
