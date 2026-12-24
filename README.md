@@ -76,17 +76,23 @@ with the user stored in the session. Exactly what is checked, and when:
   Etherpad's own namespaces (`/`, `/settings`, `/pluginfw/installer`), the
   namespaces that already exist when the hook runs, and the namespaces other
   plugins create later (socket.io announces those with its `new_namespace`
-  event); no namespace is ever checked twice. A connection whose session user
-  belongs to this plugin but whose handshake header is missing, unusable, sent
-  more than once, or names a different user is rejected; a connection whose
-  session was created by another authentication method is rejected when the
-  header names somebody else or is present but unusable. The same check runs
-  again in the namespace's `connection` handler, which socket.io calls after all
-  middlewares: a namespace another plugin creates is announced by socket.io
-  inside `Server.of()`, i.e. before that plugin can register its own middleware,
-  so our middleware can be the first one on it and see no session yet. A socket
-  whose session turns out to be stale there is closed (a pad socket is told that
-  access is denied first); sockets that pass are tracked as described below.
+  event); no namespace is ever checked twice. On a namespace another plugin
+  creates after the hook ran, socket.io emits that event before the creating
+  plugin can register its own middlewares, so the plugin keeps its middleware at
+  the end of the namespace's middleware list -- it appends it again whenever
+  somebody registers one -- which puts the other plugin's session middleware
+  ahead of the check; the namespaces that already existed when the hook ran keep
+  their order. A connection whose session user belongs to this plugin but
+  whose handshake header is missing, unusable, sent more than once, or names a
+  different user is rejected; a connection whose session was created by another
+  authentication method is rejected when the header names somebody else or is
+  present but unusable. The same check runs again in the namespace's
+  `connection` handler, which socket.io calls after all middlewares. That
+  handler stays as a fallback for the namespaces where the middleware cannot run
+  last (for example a stand-in without socket.io's private middleware list) and
+  for the paths that skip the middlewares altogether. A socket whose session
+  turns out to be stale there is closed (a pad socket is told that access is
+  denied first); sockets that pass are tracked as described below.
 * **When an HTTP request shows that the identity changed**: the sockets that are
   already open belong to the previous identity, so they are closed. A pad socket
   is first told that access is denied, so the pad shows its normal "no access"
