@@ -565,12 +565,10 @@ exports.preAuthorize = (hookName, {req}) => {
 const checkedNamespaces = new WeakSet();
 
 // Runs after every middleware of the namespace: socket.io calls the 'connection'
-// listeners once the handshake middlewares have all run. That matters because
-// socket.io emits 'new_namespace' synchronously inside Server#of(), before the
-// plugin that creates a namespace can chain its own .use() calls (see
-// node_modules/socket.io/dist/index.js), so for such a namespace our middleware
-// is the FIRST one and another plugin's session middleware runs after it: at
-// middleware time req.session is then still unset and the check above passes.
+// listeners once the handshake middlewares have all run. It stays as a fallback
+// for the namespaces where the middleware cannot run last -- see
+// keepIdentityMiddlewareLast -- and for the paths that skip the middlewares
+// altogether (socket.io's connectionStateRecovery with skipMiddlewares).
 // This listener sees the loaded session, closes the socket of a stale identity
 // and tracks the ones that are fine.
 const identityOnConnection = (socket) => {
@@ -587,14 +585,56 @@ const identityOnConnection = (socket) => {
   }
 };
 
+// Keeps the identity middleware last in a namespace's middleware list.
+// socket.io's Namespace#use() pushes onto its private `_fns` array and run()
+// walks that array in order, so a middleware another plugin registers after our
+// hook ran would otherwise come after ours -- and on a namespace announced
+// through 'new_namespace' that is exactly what happens: socket.io emits the
+// event synchronously inside Server#of(), before the creating plugin can chain
+// its own .use() calls, so at our turn socket.request.session is not loaded yet
+// and the check passes. Wrapping use() moves our middleware back to the end of
+// _fns whenever somebody appends one, which keeps the session middleware of
+// other plugins ahead of the check. The relative order of everybody else's
+// middlewares is untouched, and ours is never added twice.
+// Namespaces whose _fns is not an array (a stand-in without one, or a socket.io
+// version that stores them differently) keep the plain behaviour: nothing is
+// reordered and no error is thrown. Only namespaces announced through
+// 'new_namespace' get this wrapper: on the namespaces that exist when the hook
+// runs core's session middleware already precedes ours, and a middleware another
+// plugin adds there later must stay after the check.
+const keepIdentityMiddlewareLast = (namespace) => {
+  const originalUse = namespace.use;
+  if (typeof originalUse !== 'function') return;
+  // An arrow function: it does not need `this`, and the original is called with
+  // the namespace explicitly below.
+  namespace.use = (...args) => {
+    const result = originalUse.apply(namespace, args);
+    try {
+      // Read the array again on every call: it may have been replaced.
+      const fns = namespace._fns;
+      if (!Array.isArray(fns)) return result;
+      const index = fns.indexOf(identityMiddleware);
+      if (index !== -1 && index !== fns.length - 1) {
+        fns.splice(index, 1);
+        fns.push(identityMiddleware);
+      }
+    } catch (err) {
+      logger.warn(`Could not keep the identity middleware last: ${err.message}`);
+    }
+    return result;
+  };
+};
+
 // Adds the identity check and the socket tracking to one namespace. Returns true
-// when it was added.
-const checkNamespace = (namespace, description) => {
+// when it was added. `keepLast` asks for the middleware to be moved back to the
+// end of the list whenever somebody appends one (see keepIdentityMiddlewareLast).
+const checkNamespace = (namespace, description, keepLast = false) => {
   try {
     if (namespace == null || typeof namespace.use !== 'function') return false;
     if (checkedNamespaces.has(namespace)) return false;
     checkedNamespaces.add(namespace);
     namespace.use(identityMiddleware);
+    if (keepLast) keepIdentityMiddlewareLast(namespace);
     if (typeof namespace.on === 'function') namespace.on('connection', identityOnConnection);
     return true;
   } catch (err) {
@@ -649,7 +689,9 @@ exports.socketio = (hookName, {io: _io}) => {
     if (typeof _io.on === 'function') {
       _io.on('new_namespace', (namespace) => {
         const name = namespace != null ? namespace.name : null;
-        checkNamespace(namespace, describeValue(name));
+        // A namespace created after the hook ran: its middlewares are still being
+        // registered, so the check has to stay last.
+        checkNamespace(namespace, describeValue(name), true);
       });
     }
   } catch (err) {
