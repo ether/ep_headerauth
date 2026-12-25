@@ -163,11 +163,9 @@ session user is treated as one of this plugin's own when either
   with `"password": ""` or `"hash": ""` counts as a user that may have logged in
   with a secret, so such a session is left alone when no header arrives and is
   only removed when the header names somebody else — it is never rebuilt.
-* its shape matches what an older version stored: the `settings.users` entry
-  itself plus `username`, optionally `displayname`, `is_admin`, `readOnly` and
-  `canCreate` (exactly the properties core defines for users), plus whatever
-  Etherpad adds while browsing pads, and a username that is not a key of
-  `settings.users`.
+* its shape matches what an older version stored for a user that is not a key of
+  `settings.users`: `username`, optionally `displayname`, plus whatever Etherpad
+  adds while browsing pads, and nothing else.
 
 Such sessions are re-validated exactly like new ones: a header for another user,
 an unusable header, or no header at all removes them, so those browsers have to
@@ -183,14 +181,14 @@ What this cannot rule out:
   from a genuine password login and is left alone. Treating those sessions as our
   own would remove them on every request without a header, which would lock such
   users out of the instance while `revalidate` is on.
-* The shape test is a heuristic. A session user of another authentication plugin
-  that happens to carry only `username`, optionally `displayname`, `is_admin`,
-  `readOnly` or `canCreate`, and a username that is not a key of `settings.users`
-  is treated as one of this plugin's own. It is then removed whenever the header is missing or names
-  somebody else, which makes that plugin authenticate again — on **every** such
-  request, not just once, if your proxy sends no header at all. Give such a
-  plugin a session user with an extra property (or run it without this plugin's
-  re-validation) if that matters.
+* The shape test is a heuristic. For a username that is not a key of
+  `settings.users` it only accepts `username`, optionally `displayname`, plus
+  whatever Etherpad adds while browsing pads, so a session user of another
+  authentication plugin that carries `is_admin`, `readOnly` or `canCreate` (or
+  anything else) is left alone when the header is missing and is not rebuilt when
+  the header names the same user (it is still removed when a header names
+  somebody else). A session user that does match the shape is still removed
+  whenever the header is missing or names somebody else.
 * Independently of the above, **any** session — whoever created it — is removed
   when a valid username header names a different user, and a socket.io handshake
   of such a session is rejected. That is what closes stale sessions of privileged

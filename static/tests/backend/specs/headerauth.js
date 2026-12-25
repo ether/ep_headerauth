@@ -251,20 +251,25 @@ describe(__filename, function () {
             assert.equal(session.user, undefined);
           });
 
-      it('recognises such a session that carries readOnly and canCreate', async function () {
-        // A settings.users entry of a configured user may carry those two, and an
-        // older version stored the entry itself in the session.
+      it('leaves such a session that carries readOnly and canCreate alone', async function () {
+        // An older version stored only username/displayname for a user that is
+        // not a key of settings.users, so those two properties mean another
+        // authentication plugin wrote this session user.
         const session = sessionOf({username: 'bob', readOnly: true, canCreate: false});
         plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
-        assert.equal(session.user, undefined, 'the session is recognised and removed');
+        assert.deepEqual(session.user, {username: 'bob', readOnly: true, canCreate: false},
+            'the session is left alone');
       });
 
-      it('keeps such a session with readOnly and canCreate for the same user', async function () {
-        const session = sessionOf({username: 'bob', readOnly: true, canCreate: false});
-        plugin.preAuthorize('preAuthorize',
-            {req: reqWithHeaders({'x-authenticated-user': 'bob'}, session)});
-        assert.equal(session.user.headerauth, true, 'it is rebuilt and marked');
-      });
+      it('keeps such a session with readOnly and canCreate unchanged for the same user',
+          async function () {
+            const session = sessionOf({username: 'bob', readOnly: true, canCreate: false});
+            plugin.preAuthorize('preAuthorize',
+                {req: reqWithHeaders({'x-authenticated-user': 'bob'}, session)});
+            assert.deepEqual(session.user, {username: 'bob', readOnly: true, canCreate: false},
+                'it is kept as it is');
+            assert.equal(session.user.headerauth, undefined, 'it is not marked');
+          });
 
       it('does not rebuild such a session whose username is unsafe', async function () {
         // The rebuild applies exactly what a fresh login requires, so a stored
@@ -623,6 +628,43 @@ describe(__filename, function () {
           assert.equal(session.user, undefined);
         });
 
+    it('leaves an unmarked session user that carries is_admin alone without a header',
+        async function () {
+          // Another authentication plugin's session user for a username that is
+          // not a key of settings.users.
+          const session = sessionOf({username: 'bob', is_admin: true});
+          plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+          assert.deepEqual(session.user, {username: 'bob', is_admin: true});
+        });
+
+    it('removes such a session when the header names another user', async function () {
+      const session = sessionOf({username: 'bob', readOnly: true});
+      const result = plugin.preAuthorize('preAuthorize',
+          {req: reqWithHeaders({'x-authenticated-user': 'alice'}, session)});
+      assert.deepEqual(result, []);
+      assert.equal(session.user, undefined);
+    });
+
+    it('still recognises the legacy shape without a display name', async function () {
+      const session = sessionOf({username: 'bob'});
+      plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+      assert.equal(session.user, undefined);
+    });
+
+    it('still recognises the legacy shape with pad authorizations', async function () {
+      const session = sessionOf({username: 'bob', displayname: 'Bob Builder',
+        padAuthorizations: {p: 'create'}});
+      plugin.preAuthorize('preAuthorize', {req: reqWithHeaders({}, session)});
+      assert.equal(session.user, undefined);
+    });
+
+    it('keeps the messages of such a session when no header arrives', async function () {
+      const socket = socketWith({username: 'bob', readOnly: true}, {});
+      assert.equal(await plugin.handleMessage('handleMessage',
+          {socket, message: {type: 'CLIENT_READY'}}), undefined);
+      assert.deepEqual(socket.client.request.session.user, {username: 'bob', readOnly: true});
+    });
+
     it('does not treat a session user with other properties as its own', async function () {
       // No positive evidence and a shape that this plugin never produced: another
       // authentication plugin's session user. It is only removed when the header
@@ -783,6 +825,14 @@ describe(__filename, function () {
       request.headersDistinct = {'x-authenticated-user': ['bob', 'alice']};
       assert.ok(await handshake(io.namespaces['/pluginfw/installer'], {request}) instanceof Error);
     });
+
+    it('accepts a handshake of a session user another plugin wrote without a header',
+        async function () {
+          const io = fakeIo();
+          plugin.socketio('socketio', {io});
+          const socket = {request: socketRequest({}, {username: 'bob', readOnly: true})};
+          assert.equal(await handshake(io.namespaces['/'], socket), undefined);
+        });
 
     it('rejects a foreign session on socket.io when the header names another user',
         async function () {
