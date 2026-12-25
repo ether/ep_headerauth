@@ -57,11 +57,11 @@ const MAX_HEADER_VALUE_LENGTH = 255;
 const NON_IDENTITY_PROPERTIES = new Set(['padAuthorizations']);
 
 // The only properties an older version of this plugin put on the session user it
-// stored in the session: the settings.users entry itself (which for a configured
-// user is that entry, so is_admin, readOnly and canCreate -- exactly the
-// properties core defines for users -- may be among them), plus `displayname`.
-const LEGACY_IDENTITY_PROPERTIES =
-  new Set(['username', 'displayname', 'is_admin', 'readOnly', 'canCreate']);
+// stored in the session for a user that is not a key of settings.users: it stored
+// that user's empty entry and set `username`, plus `displayname` when the display
+// name header was present. Anything else on such a session user -- `is_admin`,
+// `readOnly`, `canCreate`, ... -- was written by another authentication plugin.
+const LEGACY_IDENTITY_PROPERTIES = new Set(['username', 'displayname']);
 
 // Properties of a settings.users entry that this plugin copies into the session
 // user it builds. Etherpad core reads is_admin (webaccess.ts, adminsettings.ts),
@@ -127,17 +127,19 @@ const notFromCorePasswordLogin = (user) => {
 };
 
 // True if the shape of an unmarked session user matches the object an older
-// version of this plugin stored: the settings.users entry itself (which for a
-// user that is not configured in settings.users is an empty object) plus
-// `username`, optionally `displayname` and `is_admin`, plus whatever Etherpad
-// adds while browsing pads. This is a heuristic, not proof -- see README.md,
-// "Upgrading from 1.1.x and earlier", for what it cannot rule out.
+// version of this plugin stored for a user that is not a key of settings.users:
+// `username`, optionally `displayname`, plus whatever Etherpad adds while
+// browsing pads, and nothing else. A session user carrying `is_admin`, `readOnly`
+// or `canCreate` for such a username belongs to another authentication plugin.
+// This is a heuristic, not proof -- see README.md, "Upgrading from 1.1.x and
+// earlier", for what it cannot rule out.
 const looksLikeLegacySessionUser = (user) => {
   const users = settings != null ? settings.users : null;
   if (users != null && typeof users === 'object' && hasOwn(users, user.username)) return false;
-  return Object.keys(user)
-      .filter((key) => !NON_IDENTITY_PROPERTIES.has(key))
-      .every((key) => LEGACY_IDENTITY_PROPERTIES.has(key));
+  const identityKeys = Object.keys(user)
+      .filter((key) => !NON_IDENTITY_PROPERTIES.has(key));
+  return identityKeys.includes('username') &&
+      identityKeys.every((key) => LEGACY_IDENTITY_PROPERTIES.has(key));
 };
 
 // True if the given session user belongs to this plugin: either because this
